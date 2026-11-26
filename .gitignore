@@ -1,0 +1,5 @@
+# App Laravel gerada pelos scripts de cada capítulo (capNN/reproduzir.sh)
+/cap*/app/
+
+# Erros das execuções de agentes/testar.sh
+/agentes/execucoes/erro-*.log

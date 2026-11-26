@@ -1,0 +1,19 @@
+# produção em container (servidor novo)
+services:
+  app:
+    image: registry.example.com/loja:${TAG}
+    env_file: .env
+    ports:
+      - "8080:8080"
+
+  worker:
+    image: registry.example.com/loja:${TAG}
+    env_file: .env
+    # o php é o PID 1 e recebe o SIGTERM; config:cache vai no build
+    command: ["php", "artisan", "queue:work", "redis", "--timeout=60", "--max-time=3600"]
+    # acima do --timeout: o worker termina o job antes do SIGKILL
+    stop_grace_period: 75s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine

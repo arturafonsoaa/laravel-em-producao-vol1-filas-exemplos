@@ -1,0 +1,23 @@
+Commit "Envia a série na emissão da nota" (deploy de ontem; a API
+passou a recusar nota sem série). Havia jobs IssueInvoice na fila e em
+failed_jobs no momento do deploy.
+
+--- a/app/Jobs/IssueInvoice.php
++++ b/app/Jobs/IssueInvoice.php
+@@ -24,6 +24,7 @@ final class IssueInvoice implements ShouldQueue
+     public function __construct(
+         public readonly Order $order,
++        public readonly string $series = '1',
+     ) {}
+@@ -38,7 +39,7 @@ final class IssueInvoice implements ShouldQueue
+         $this->order->update([
+             'invoice_status' => 'issued',
+-            'invoice_number' => $api->issue($this->order),
++            'invoice_number' => $api->issue($this->order, $this->series),
+         ]);
+     }
+--- a/app/Services/InvoiceApi.php
++++ b/app/Services/InvoiceApi.php
+@@ -10,7 +10,7 @@ final class InvoiceApi
+-    public function issue(Order $order): string
++    public function issue(Order $order, string $series): string

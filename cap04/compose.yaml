@@ -1,0 +1,22 @@
+services:
+  redis:
+    image: redis:7-alpine
+
+  app:
+    build: .
+    image: livro-filas-cap04
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    working_dir: /app
+    volumes:
+      - ./app:/app
+    depends_on:
+      - redis
+    environment:
+      HOME: /tmp
+      COMPOSER_HOME: /tmp/composer
+      QUEUE_CONNECTION: redis
+      CACHE_STORE: redis
+      REDIS_HOST: redis
+      REDIS_CLIENT: predis
+      LOG_CHANNEL: single
+      REDIS_QUEUE_RETRY_AFTER: ${RETRY_AFTER:-90}

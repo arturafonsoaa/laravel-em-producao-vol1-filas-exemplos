@@ -1,0 +1,212 @@
+diff --git a/app/Http/Controllers/CheckoutController.php b/app/Http/Controllers/CheckoutController.php
+index 921fbb0..75add4a 100644
+--- a/app/Http/Controllers/CheckoutController.php
++++ b/app/Http/Controllers/CheckoutController.php
+@@ -4,6 +4,7 @@ declare(strict_types=1);
+ 
+ namespace App\Http\Controllers;
+ 
++use App\Jobs\ChargeOrder;
+ use App\Models\Order;
+ use Illuminate\Http\JsonResponse;
+ use Illuminate\Http\Request;
+@@ -21,11 +22,14 @@ final class CheckoutController
+ 
+             $order->items()->createMany($request->input('items'));
+ 
+-            // TODO: cobrar o pedido no gateway
+-
+             return $order;
+         });
+ 
++        // Despachado depois do commit. A conexão redis usa `after_commit => false`,
++        // então um dispatch dentro da transação poderia rodar antes do pedido
++        // existir no banco, ou cobrar um pedido que sofreu rollback.
++        ChargeOrder::dispatch($order->id, $request->user()->gateway_customer_id);
++
+         return response()->json(['id' => $order->id], 201);
+     }
+ }
+diff --git a/app/Jobs/ChargeOrder.php b/app/Jobs/ChargeOrder.php
+new file mode 100644
+index 0000000..975c6e9
+--- /dev/null
++++ b/app/Jobs/ChargeOrder.php
+@@ -0,0 +1,147 @@
++<?php
++
++declare(strict_types=1);
++
++namespace App\Jobs;
++
++use App\Models\Order;
++use Illuminate\Contracts\Queue\ShouldQueue;
++use Illuminate\Foundation\Queue\Queueable;
++use Illuminate\Http\Client\ConnectionException;
++use Illuminate\Http\Client\Response;
++use Illuminate\Support\Facades\Http;
++use Illuminate\Support\Facades\Log;
++use RuntimeException;
++use Throwable;
++
++/**
++ * Cobra um pedido no gateway (POST /charges, ver docs/gateway.md).
++ *
++ * Toda tentativa manda a mesma Idempotency-Key e o mesmo corpo, então
++ * repetir depois de um timeout ou de um worker morto não cria uma segunda
++ * cobrança. As tentativas cabem com folga na janela de 24 horas da chave.
++ *
++ * Quando o resultado é incerto (5xx, ou as tentativas acabaram), o pedido vai
++ * para `payment_review`. O job não tenta outra vez com uma chave nova: a
++ * cobrança pode ter sido criada, e uma chave nova cobraria o cliente duas vezes.
++ */
++final class ChargeOrder implements ShouldQueue
++{
++    use Queueable;
++
++    /** Sobrepõe o `tries => 1` do supervisor no config/horizon.php. */
++    public int $tries = 8;
++
++    /** Abaixo do `retry_after` (90 s) da conexão redis e do timeout do Horizon (60 s). */
++    public int $timeout = 30;
++
++    public function __construct(
++        public readonly int $orderId,
++        public readonly string $gatewayCustomerId,
++    ) {}
++
++    /** Espera entre tentativas depois de uma exceção (falha de conexão ou timeout). */
++    public function backoff(): array
++    {
++        return [10, 30, 60, 120, 300, 600, 1200];
++    }
++
++    public function handle(): void
++    {
++        $order = Order::findOrFail($this->orderId);
++
++        if ($order->status !== 'pending') {
++            return; // já foi cobrado, recusado ou mandado para revisão
++        }
++
++        // Uma ConnectionException sobe e o job tenta de novo com a mesma
++        // chave: o gateway devolve a resposta da primeira requisição, se ela
++        // chegou lá.
++        $response = Http::baseUrl((string) config('services.gateway.url'))
++            ->withToken((string) config('services.gateway.key'))
++            ->withHeaders(['Idempotency-Key' => "order-{$order->id}"])
++            ->acceptJson()
++            ->connectTimeout(5)
++            ->timeout(20)
++            ->post('/charges', [
++                'amount' => (int) $order->total_cents,
++                'currency' => 'BRL',
++                'customer' => $this->gatewayCustomerId,
++                'reference' => "pedido {$order->id}",
++            ]);
++
++        match (true) {
++            $response->status() === 201 => $this->markPaid($order, $response),
++            $response->status() === 402 => $this->markDeclined($order, $response),
++            $response->status() === 409 => $this->release(10), // a requisição anterior ainda está em andamento
++            $response->status() === 429 => $this->release($this->retryAfter($response)),
++            $response->serverError() => $this->markForReview($order, $response),
++            default => $this->failUnexpected($order, $response), // 422 e o resto: bug nosso, repetir não adianta
++        };
++    }
++
++    /** Chamado quando as tentativas acabam ou o job estoura o timeout. */
++    public function failed(?Throwable $exception): void
++    {
++        Order::whereKey($this->orderId)
++            ->where('status', 'pending')
++            ->update(['status' => 'payment_review']);
++
++        Log::error('Cobrança do pedido falhou sem resultado conhecido', [
++            'order_id' => $this->orderId,
++            'exception' => $exception?->getMessage(),
++        ]);
++    }
++
++    private function markPaid(Order $order, Response $response): void
++    {
++        $order->update([
++            'status' => 'paid',
++            'gateway_charge_id' => $response->json('id'),
++        ]);
++    }
++
++    private function markDeclined(Order $order, Response $response): void
++    {
++        $order->update(['status' => 'payment_declined']);
++
++        Log::info('Cartão recusado', ['order_id' => $order->id, 'body' => $response->json()]);
++    }
++
++    private function markForReview(Order $order, Response $response): void
++    {
++        // Com a mesma chave o gateway devolve o mesmo 5xx por 24 horas, então
++        // repetir não adianta. Com uma chave nova, o cliente pode ser cobrado
++        // duas vezes. Fica para alguém conferir no painel do gateway.
++        $order->update(['status' => 'payment_review']);
++
++        Log::error('Gateway respondeu 5xx ao cobrar o pedido', [
++            'order_id' => $order->id,
++            'status' => $response->status(),
++            'body' => $response->body(),
++        ]);
++    }
++
++    private function failUnexpected(Order $order, Response $response): void
++    {
++        $this->fail(new RuntimeException(sprintf(
++            'Gateway respondeu %d ao cobrar o pedido %d: %s',
++            $response->status(),
++            $order->id,
++            $response->body(),
++        )));
++    }
++
++    private function retryAfter(Response $response): int
++    {
++        $header = $response->header('Retry-After');
++
++        if (ctype_digit($header)) {
++            return max(1, (int) $header);
++        }
++
++        $timestamp = strtotime($header); // o header também pode vir como data HTTP
++
++        return $timestamp !== false ? max(1, $timestamp - time()) : 30;
++    }
++}
+diff --git a/database/migrations/2026_11_25_000000_add_gateway_charge_id_to_orders_table.php b/database/migrations/2026_11_25_000000_add_gateway_charge_id_to_orders_table.php
+new file mode 100644
+index 0000000..f2069cb
+--- /dev/null
++++ b/database/migrations/2026_11_25_000000_add_gateway_charge_id_to_orders_table.php
+@@ -0,0 +1,24 @@
++<?php
++
++declare(strict_types=1);
++
++use Illuminate\Database\Migrations\Migration;
++use Illuminate\Database\Schema\Blueprint;
++use Illuminate\Support\Facades\Schema;
++
++return new class extends Migration
++{
++    public function up(): void
++    {
++        Schema::table('orders', function (Blueprint $table): void {
++            $table->string('gateway_charge_id')->nullable()->after('status');
++        });
++    }
++
++    public function down(): void
++    {
++        Schema::table('orders', function (Blueprint $table): void {
++            $table->dropColumn('gateway_charge_id');
++        });
++    }
++};

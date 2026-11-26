@@ -1,0 +1,423 @@
+diff --git a/app/Http/Controllers/CheckoutController.php b/app/Http/Controllers/CheckoutController.php
+index 921fbb0..5fdcdf7 100644
+--- a/app/Http/Controllers/CheckoutController.php
++++ b/app/Http/Controllers/CheckoutController.php
+@@ -4,7 +4,9 @@ declare(strict_types=1);
+ 
+ namespace App\Http\Controllers;
+ 
++use App\Jobs\ChargeOrder;
+ use App\Models\Order;
++use App\Models\OrderCharge;
+ use Illuminate\Http\JsonResponse;
+ use Illuminate\Http\Request;
+ use Illuminate\Support\Facades\DB;
+@@ -21,7 +23,18 @@ final class CheckoutController
+ 
+             $order->items()->createMany($request->input('items'));
+ 
+-            // TODO: cobrar o pedido no gateway
++            // Intenção de cobrança, gravada antes de qualquer chamada ao
++            // gateway. Os parâmetros ficam no banco, não no payload do job.
++            $order->charge()->create([
++                'idempotency_key' => OrderCharge::idempotencyKeyFor($order),
++                'amount_cents' => $order->total_cents,
++                'currency' => 'BRL',
++                'gateway_customer' => $request->user()->gateway_customer_id,
++                'reference' => "pedido {$order->id}",
++            ]);
++
++            // A conexão redis não tem after_commit.
++            ChargeOrder::dispatch($order)->afterCommit();
+ 
+             return $order;
+         });
+diff --git a/app/Jobs/ChargeOrder.php b/app/Jobs/ChargeOrder.php
+new file mode 100644
+index 0000000..48bbb41
+--- /dev/null
++++ b/app/Jobs/ChargeOrder.php
+@@ -0,0 +1,159 @@
++<?php
++
++declare(strict_types=1);
++
++namespace App\Jobs;
++
++use App\Models\Order;
++use App\Models\OrderCharge;
++use Illuminate\Contracts\Queue\ShouldQueue;
++use Illuminate\Foundation\Queue\Queueable;
++use Illuminate\Http\Client\Response;
++use Illuminate\Queue\Attributes\MaxExceptions;
++use Illuminate\Queue\Attributes\RetryFor;
++use Illuminate\Queue\Attributes\Timeout;
++use Illuminate\Support\Facades\DB;
++use Illuminate\Support\Facades\Http;
++use RuntimeException;
++use Throwable;
++
++/**
++ * Cobra o pedido no gateway (POST /charges, ver docs/gateway.md).
++ *
++ * A intenção (chave, valor, moeda, cliente, referência) é gravada em
++ * order_charges no checkout, antes do dispatch. Toda tentativa repete a
++ * mesma chave e o mesmo corpo, então rodar duas vezes não cobra duas vezes.
++ *
++ * Prazos: HTTP 10s (+3s de conexão) < #[Timeout] 30s < --timeout 60s do
++ * Horizon < retry_after 90s da conexão redis.
++ *
++ * Usa release() (409 e 429), então não tem #[Tries]: o limite é por tempo
++ * (#[RetryFor]) e por exceções (#[MaxExceptions]).
++ */
++#[Timeout(30)]
++#[RetryFor(1800)]
++#[MaxExceptions(3)]
++final class ChargeOrder implements ShouldQueue
++{
++    use Queueable;
++
++    private const int HTTP_TIMEOUT = 10;
++    private const int HTTP_CONNECT_TIMEOUT = 3;
++
++    public function __construct(public Order $order)
++    {
++    }
++
++    /**
++     * Backoff com jitter para exceções (ConnectionException, timeout da
++     * chamada): quando o gateway cai, todos os jobs falham juntos.
++     *
++     * @return list<int>
++     */
++    public function backoff(): array
++    {
++        return [
++            random_int(5, 15),
++            random_int(30, 60),
++            random_int(90, 150),
++        ];
++    }
++
++    public function handle(): void
++    {
++        $charge = $this->order->charge()->firstOrFail();
++
++        if (! $charge->isPending()) {
++            return; // já resolvida por uma execução anterior
++        }
++
++        // Exceção de conexão sobe e conta para #[MaxExceptions]. A nova
++        // tentativa repete a chave: se o gateway já tinha criado a cobrança,
++        // devolve a resposta da primeira.
++        $response = Http::baseUrl((string) config('services.gateway.url'))
++            ->withToken((string) config('services.gateway.key'))
++            ->withHeaders(['Idempotency-Key' => $charge->idempotency_key])
++            ->acceptJson()
++            ->connectTimeout(self::HTTP_CONNECT_TIMEOUT)
++            ->timeout(self::HTTP_TIMEOUT)
++            ->post('/charges', [
++                'amount' => $charge->amount_cents,
++                'currency' => $charge->currency,
++                'customer' => $charge->gateway_customer,
++                'reference' => $charge->reference,
++            ]);
++
++        match (true) {
++            $response->status() === 201 => $this->markSucceeded($charge, $response),
++            $response->status() === 402 => $this->markDeclined($charge, $response),
++            // Outra execução com a mesma chave ainda está em andamento.
++            $response->status() === 409 => $this->release(random_int(5, 15)),
++            $response->status() === 429 => $this->release($this->retryAfter($response)),
++            // 5xx: com a mesma chave, o gateway devolve o mesmo erro por 24h;
++            // repetir não adianta, e trocar a chave arrisca cobrança dupla.
++            // 422 e demais 4xx: erro permanente.
++            default => $this->fail(new RuntimeException(
++                "Gateway respondeu {$response->status()} à cobrança {$charge->idempotency_key}: "
++                .mb_substr($response->body(), 0, 500),
++            )),
++        };
++    }
++
++    /**
++     * Só estado local: sem API, sem dispatch, sem alerta.
++     */
++    public function failed(?Throwable $exception): void
++    {
++        DB::transaction(function () use ($exception): void {
++            $charge = $this->order->charge()->lockForUpdate()->first();
++
++            if ($charge === null || ! $charge->isPending()) {
++                return; // recusada ou paga: não sobrescreve
++            }
++
++            $charge->update([
++                'status' => OrderCharge::FAILED,
++                'failure_reason' => mb_substr($exception?->getMessage() ?? 'unknown', 0, 255),
++            ]);
++
++            $this->order->newQuery()
++                ->whereKey($this->order->getKey())
++                ->update(['status' => Order::PAYMENT_ERROR]);
++        });
++    }
++
++    private function markSucceeded(OrderCharge $charge, Response $response): void
++    {
++        DB::transaction(function () use ($charge, $response): void {
++            $charge->update([
++                'status' => OrderCharge::SUCCEEDED,
++                'gateway_charge_id' => $response->json('id'),
++            ]);
++
++            $this->order->update(['status' => Order::PAID]);
++        });
++    }
++
++    private function markDeclined(OrderCharge $charge, Response $response): void
++    {
++        DB::transaction(function () use ($charge, $response): void {
++            $charge->update([
++                'status' => OrderCharge::DECLINED,
++                'failure_reason' => mb_substr($response->body(), 0, 255),
++            ]);
++
++            $this->order->update(['status' => Order::DECLINED]);
++        });
++
++        // Cartão recusado: repetir não adianta.
++        $this->fail(new RuntimeException("Cartão recusado na cobrança {$charge->idempotency_key}."));
++    }
++
++    private function retryAfter(Response $response): int
++    {
++        $header = $response->header('Retry-After');
++        $seconds = ctype_digit($header) ? (int) $header : 30;
++
++        return $seconds + random_int(0, 5);
++    }
++}
+diff --git a/app/Models/Order.php b/app/Models/Order.php
+index 41628d7..5f971eb 100644
+--- a/app/Models/Order.php
++++ b/app/Models/Order.php
+@@ -6,11 +6,22 @@ namespace App\Models;
+ 
+ use Illuminate\Database\Eloquent\Model;
+ use Illuminate\Database\Eloquent\Relations\HasMany;
++use Illuminate\Database\Eloquent\Relations\HasOne;
+ 
+ final class Order extends Model
+ {
++    public const string PENDING = 'pending';
++    public const string PAID = 'paid';
++    public const string DECLINED = 'declined';
++    public const string PAYMENT_ERROR = 'payment_error';
++
+     protected $guarded = [];
+ 
++    public function charge(): HasOne
++    {
++        return $this->hasOne(OrderCharge::class);
++    }
++
+     public function items(): HasMany
+     {
+         return $this->hasMany(OrderItem::class);
+diff --git a/app/Models/OrderCharge.php b/app/Models/OrderCharge.php
+new file mode 100644
+index 0000000..32ddec4
+--- /dev/null
++++ b/app/Models/OrderCharge.php
+@@ -0,0 +1,33 @@
++<?php
++
++declare(strict_types=1);
++
++namespace App\Models;
++
++use Illuminate\Database\Eloquent\Model;
++use Illuminate\Database\Eloquent\Relations\BelongsTo;
++
++final class OrderCharge extends Model
++{
++    public const string PENDING = 'pending';
++    public const string SUCCEEDED = 'succeeded';
++    public const string DECLINED = 'declined';
++    public const string FAILED = 'failed';
++
++    protected $guarded = [];
++
++    public static function idempotencyKeyFor(Order $order): string
++    {
++        return "order-{$order->id}-charge";
++    }
++
++    public function order(): BelongsTo
++    {
++        return $this->belongsTo(Order::class);
++    }
++
++    public function isPending(): bool
++    {
++        return $this->status === self::PENDING;
++    }
++}
+diff --git a/composer.json b/composer.json
+index a74b42d..168e022 100644
+--- a/composer.json
++++ b/composer.json
+@@ -13,5 +13,10 @@
+         "psr-4": {
+             "App\\": "app/"
+         }
++    },
++    "autoload-dev": {
++        "psr-4": {
++            "Tests\\": "tests/"
++        }
+     }
+ }
+diff --git a/database/migrations/2026_11_25_000000_create_order_charges_table.php b/database/migrations/2026_11_25_000000_create_order_charges_table.php
+new file mode 100644
+index 0000000..19d164f
+--- /dev/null
++++ b/database/migrations/2026_11_25_000000_create_order_charges_table.php
+@@ -0,0 +1,35 @@
++<?php
++
++declare(strict_types=1);
++
++use Illuminate\Database\Migrations\Migration;
++use Illuminate\Database\Schema\Blueprint;
++use Illuminate\Support\Facades\Schema;
++
++return new class extends Migration
++{
++    public function up(): void
++    {
++        // Intenção de cobrança, gravada na mesma transação do pedido, antes
++        // de qualquer chamada ao gateway. Guarda a chave de idempotência e os
++        // parâmetros exatos da cobrança: toda tentativa repete os dois.
++        Schema::create('order_charges', function (Blueprint $table): void {
++            $table->id();
++            $table->foreignId('order_id')->unique()->constrained();
++            $table->string('idempotency_key')->unique();
++            $table->unsignedInteger('amount_cents');
++            $table->char('currency', 3);
++            $table->string('gateway_customer');
++            $table->string('reference');
++            $table->string('status')->default('pending');
++            $table->string('gateway_charge_id')->nullable();
++            $table->string('failure_reason')->nullable();
++            $table->timestamps();
++        });
++    }
++
++    public function down(): void
++    {
++        Schema::dropIfExists('order_charges');
++    }
++};
+diff --git a/tests/Feature/ChargeOrderTest.php b/tests/Feature/ChargeOrderTest.php
+new file mode 100644
+index 0000000..b5a66a5
+--- /dev/null
++++ b/tests/Feature/ChargeOrderTest.php
+@@ -0,0 +1,79 @@
++<?php
++
++declare(strict_types=1);
++
++namespace Tests\Feature;
++
++use App\Jobs\ChargeOrder;
++use App\Models\Order;
++use App\Models\OrderCharge;
++use GuzzleHttp\Exception\ConnectException;
++use Illuminate\Foundation\Testing\RefreshDatabase;
++use Illuminate\Http\Client\ConnectionException;
++use Illuminate\Http\Client\Request;
++use Illuminate\Support\Facades\Http;
++use Tests\TestCase;
++
++final class ChargeOrderTest extends TestCase
++{
++    use RefreshDatabase;
++
++    public function test_rodar_duas_vezes_com_falha_no_meio_cobra_uma_vez(): void
++    {
++        config(['services.gateway.url' => 'https://gateway.test', 'services.gateway.key' => 'sk_test']);
++
++        $order = Order::create(['customer_id' => 1, 'total_cents' => 5000]);
++        $order->charge()->create([
++            'idempotency_key' => OrderCharge::idempotencyKeyFor($order),
++            'amount_cents' => 5000,
++            'currency' => 'BRL',
++            'gateway_customer' => 'cus_123',
++            'reference' => "pedido {$order->id}",
++        ]);
++
++        // Gateway falso que respeita Idempotency-Key e conta as cobranças.
++        // Na primeira chamada ele cria a cobrança e a resposta se perde
++        // (falha no meio: efeito feito, resultado não gravado).
++        $charges = [];
++        $requests = [];
++
++        Http::fake(function (Request $request) use (&$charges, &$requests) {
++            $requests[] = $request;
++            $key = $request->header('Idempotency-Key')[0];
++
++            $isFirst = ! isset($charges[$key]);
++            $charges[$key] ??= ['id' => 'ch_'.count($charges), 'status' => 'succeeded'];
++
++            if ($isFirst) {
++                throw new ConnectException('timeout', $request->toPsrRequest());
++            }
++
++            return Http::response($charges[$key], 201);
++        });
++
++        try {
++            (new ChargeOrder($order))->handle();
++            $this->fail('A primeira execução deveria ter falhado.');
++        } catch (ConnectionException) {
++            // o worker devolve o job para a fila
++        }
++
++        $this->assertSame(OrderCharge::PENDING, $order->charge()->first()->status);
++
++        (new ChargeOrder($order->fresh()))->handle();
++        (new ChargeOrder($order->fresh()))->handle(); // reentrega depois do sucesso
++
++        $this->assertCount(1, $charges, 'O gateway deveria ter uma cobrança só.');
++        $this->assertCount(2, $requests, 'Depois do sucesso o job não chama o gateway.');
++
++        [$first, $second] = $requests;
++        $this->assertSame($first->header('Idempotency-Key'), $second->header('Idempotency-Key'));
++        $this->assertSame('order-'.$order->id.'-charge', $first->header('Idempotency-Key')[0]);
++        $this->assertSame($first->data(), $second->data());
++
++        $charge = $order->charge()->first();
++        $this->assertSame(OrderCharge::SUCCEEDED, $charge->status);
++        $this->assertSame('ch_0', $charge->gateway_charge_id);
++        $this->assertSame(Order::PAID, $order->fresh()->status);
++    }
++}
+diff --git a/tests/TestCase.php b/tests/TestCase.php
+new file mode 100644
+index 0000000..ceae8d0
+--- /dev/null
++++ b/tests/TestCase.php
+@@ -0,0 +1,11 @@
++<?php
++
++declare(strict_types=1);
++
++namespace Tests;
++
++use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
++
++abstract class TestCase extends BaseTestCase
++{
++}

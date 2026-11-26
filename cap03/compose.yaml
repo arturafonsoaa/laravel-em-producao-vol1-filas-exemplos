@@ -1,0 +1,40 @@
+services:
+  redis:
+    image: redis:7-alpine
+
+  # Gateway de pagamento de mentira (gateway/index.php), no servidor
+  # embutido do PHP. Guarda as cobranças no Redis, fora do banco da
+  # app: é o "lado de lá" da cobrança.
+  gateway:
+    image: livro-filas-cap03
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    command: php -S 0.0.0.0:8080 /gateway/index.php
+    volumes:
+      - ./app:/app
+      - ./gateway:/gateway
+    depends_on:
+      - redis
+    environment:
+      PHP_CLI_SERVER_WORKERS: 4
+      REDIS_HOST: redis
+
+  app:
+    build: .
+    image: livro-filas-cap03
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    working_dir: /app
+    volumes:
+      - ./app:/app
+    depends_on:
+      - redis
+      - gateway
+    environment:
+      HOME: /tmp
+      COMPOSER_HOME: /tmp/composer
+      QUEUE_CONNECTION: redis
+      CACHE_STORE: redis
+      REDIS_HOST: redis
+      REDIS_CLIENT: predis
+      LOG_CHANNEL: single
+      GATEWAY_URL: http://gateway:8080
+      REDIS_QUEUE_RETRY_AFTER: ${RETRY_AFTER:-90}

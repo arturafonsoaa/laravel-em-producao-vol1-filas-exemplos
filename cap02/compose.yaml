@@ -1,0 +1,54 @@
+services:
+  # Um Redis só, como no config padrão do Laravel: a queue no banco 0,
+  # o cache no banco 1. Os scripts e testes ajustam maxmemory e
+  # maxmemory-policy com CONFIG SET.
+  redis:
+    image: redis:7-alpine
+
+  # Redis só do cache, para a versão certa (REDIS_CACHE_HOST).
+  redis-cache:
+    image: redis:7-alpine
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: app
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+
+  # Emulador local do SQS. Não é a AWS: os testes conferem o que o
+  # Laravel envia e recebe, e o comportamento do SQS vem da
+  # documentação da AWS.
+  sqs:
+    image: softwaremill/elasticmq-native:1.6.11
+
+  app:
+    build: .
+    image: livro-filas-cap02
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    working_dir: /app
+    volumes:
+      - ./app:/app
+    depends_on:
+      - redis
+      - redis-cache
+      - postgres
+      - sqs
+    environment:
+      HOME: /tmp
+      COMPOSER_HOME: /tmp/composer
+      QUEUE_CONNECTION: redis
+      CACHE_STORE: redis
+      REDIS_HOST: redis
+      REDIS_CLIENT: predis
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres
+      DB_DATABASE: app
+      DB_USERNAME: app
+      DB_PASSWORD: app
+      AWS_ACCESS_KEY_ID: x
+      AWS_SECRET_ACCESS_KEY: x
+      AWS_DEFAULT_REGION: us-east-1
+      SQS_PREFIX: http://sqs:9324/000000000000
+      SQS_ENDPOINT: http://sqs:9324
+      LOG_CHANNEL: single

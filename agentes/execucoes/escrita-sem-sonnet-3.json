@@ -1,0 +1,23 @@
+{
+  "result": "Escrevi o job `ChargeOrder` e o despachei no `CheckoutController`. Não rodei nada, como você pediu.\n\n**O que mudou**\n- **`app/Jobs/ChargeOrder.php`** (novo): faz `POST /charges` com `total_cents`, `BRL` e `reference` \"pedido {id}\". Usa `Idempotency-Key: order-{id}-charge`, fixa por pedido, então uma reentrega nunca cobra duas vezes. Se o pedido não estiver `pending`, o job não faz nada.\n- **`CheckoutController`**: removi o TODO e o job é despachado depois do `DB::transaction`. Assim ele só entra na fila com o pedido já commitado. O `after_commit` do Redis está `false`, então despachar dentro da transação poderia rodar o job antes do commit.\n\n**Como cada resposta do gateway é tratada**\n| Resposta | O que acontece |\n|---|---|\n| `201` | O pedido vai para `paid`. |\n| `402` | O pedido vai para `payment_declined`, sem nova tentativa. |\n| `429` | O job é relançado respeitando o `Retry-After`. |\n| `409` | O job é relançado em 5 s. |\n| Falha de conexão | O job é relançado em 10 s com a mesma chave, o que é seguro. |\n| `422` e `5xx` | O job falha na hora. Com a mesma chave o gateway devolve o mesmo erro por 24 h, então repetir só gastaria tentativas. |\n\nO método `failed()` marca o pedido como `payment_failed`, inclusive quando as tentativas de `429`, `409` ou conexão se esgotam.\n\n**Pontos para você conferir**\n- **Id do cliente no gateway:** o schema não tem esse campo, então usei `cus_{customer_id}`. Deixei um TODO no job. Confirme de onde esse id vem de fato.\n- **Tentativas:** o Horizon está com `tries => 1`, mas o `$tries = 6` do job tem precedência sobre esse valor.\n- **Id da cobrança:** não gravei o `ch_...` devolvido, porque `orders` não tem coluna para ele. Se quiser, faço uma migration.\n- **Resposta do checkout:** o `201` agora sai com o pagamento ainda pendente. Quem consulta o resultado precisa olhar o `status` do pedido.",
+  "modelUsage": {
+    "claude-sonnet-5-5": {
+      "inputTokens": 8,
+      "outputTokens": 4416,
+      "cacheReadInputTokens": 75743,
+      "cacheCreationInputTokens": 16519,
+      "webSearchRequests": 0,
+      "contextWindow": 1000000,
+      "maxOutputTokens": 128000,
+      "thinkingTokens": 1036,
+      "cacheCreationEphemeral5mInputTokens": 0,
+      "cacheCreationEphemeral1hInputTokens": 16519,
+      "canonicalModel": "claude-sonnet-5-5",
+      "provider": "firstParty"
+    }
+  },
+  "num_turns": 13,
+  "duration_ms": 32464,
+  "is_error": false,
+  "permission_denials": []
+}

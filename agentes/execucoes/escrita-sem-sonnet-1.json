@@ -1,0 +1,23 @@
+{
+  "result": "Escrevi o job e o despacho no checkout. Não rodei nada, como você pediu.\n\n**O que mudou**\n- `app/Jobs/ChargeOrder.php` (novo): faz o `POST /charges` com o valor do pedido, `BRL` e `reference` \"pedido {id}\".\n- `CheckoutController`: no lugar do TODO, `ChargeOrder::dispatch($order->id)->afterCommit()`. O `after_commit` do Redis está `false`, então sem isso o worker poderia rodar antes do commit da transação e não achar o pedido.\n- `database/migrations/2026_11_25_000000_add_charge_columns_to_orders_table.php` (novo): cria `charge_id` e `charge_attempt` em `orders`.\n\n**Como o job trata cada resposta do gateway**\n\n| Resposta | Efeito |\n|---|---|\n| `201` com `status: succeeded` | O pedido vira `paid` e guarda o `charge_id`. |\n| `402` | O pedido vira `payment_declined`, sem nova tentativa. |\n| `409` | O job volta para a fila em 5s. |\n| `429` | O job volta para a fila respeitando o `Retry-After` (30s se o header faltar). |\n| `5xx` | O job tenta de novo com backoff e com uma chave nova. |\n| `422` e outros | O job falha na hora, sem repetir. |\n\n- **Idempotência:** a chave é `order-{id}-{charge_attempt}`. Se a chamada der timeout ou falha de conexão, a nova tentativa reaproveita a chave, então não há cobrança duplicada.\n- **Chave nova só no 5xx:** o gateway devolve o mesmo erro por 24h para a mesma chave. Por isso o job incrementa `charge_attempt` nesse caso.\n- **Reexecução:** se o pedido não estiver `pending`, o job não faz nada.\n- **Timeouts e tentativas:** `$tries = 8` no job, porque o Horizon está com `tries => 1` e o valor do job tem precedência. O timeout de 45s fica abaixo dos 60s do supervisor e dos 90s do `retry_after`.\n- **Esgotou as tentativas:** o pedido vira `payment_error`. Esse estado precisa de conferência manual, porque depois de timeouts a cobrança pode ter sido criada no gateway.\n\n**Decisões suas**\n- **Customer no gateway:** o repo não tem mapeamento entre `customer_id` local e o `cus_...` do gateway. Usei `\"cus_{customer_id}\"` como suposição, em `ChargeOrder.php`. Se existir um campo ou serviço para isso, troque nesse ponto.\n- **Status novos:** `paid`, `payment_declined` e `payment_error` são strings livres, porque `status` é um `string`. Ajuste os nomes se o resto do sistema usar outros.",
+  "modelUsage": {
+    "claude-sonnet-5-5": {
+      "inputTokens": 8,
+      "outputTokens": 5993,
+      "cacheReadInputTokens": 77850,
+      "cacheCreationInputTokens": 19163,
+      "webSearchRequests": 0,
+      "contextWindow": 1000000,
+      "maxOutputTokens": 128000,
+      "thinkingTokens": 1622,
+      "cacheCreationEphemeral5mInputTokens": 0,
+      "cacheCreationEphemeral1hInputTokens": 19163,
+      "canonicalModel": "claude-sonnet-5-5",
+      "provider": "firstParty"
+    }
+  },
+  "num_turns": 14,
+  "duration_ms": 42528,
+  "is_error": false,
+  "permission_denials": []
+}

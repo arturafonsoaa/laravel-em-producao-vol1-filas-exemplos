@@ -1,0 +1,189 @@
+diff --git a/app/Http/Controllers/CheckoutController.php b/app/Http/Controllers/CheckoutController.php
+index 921fbb0..0dea77c 100644
+--- a/app/Http/Controllers/CheckoutController.php
++++ b/app/Http/Controllers/CheckoutController.php
+@@ -4,6 +4,7 @@ declare(strict_types=1);
+ 
+ namespace App\Http\Controllers;
+ 
++use App\Jobs\ChargeOrder;
+ use App\Models\Order;
+ use Illuminate\Http\JsonResponse;
+ use Illuminate\Http\Request;
+@@ -21,7 +22,9 @@ final class CheckoutController
+ 
+             $order->items()->createMany($request->input('items'));
+ 
+-            // TODO: cobrar o pedido no gateway
++            // afterCommit: o worker só pode ver o pedido depois do commit
++            // (queue.redis.after_commit é false).
++            ChargeOrder::dispatch($order->id)->afterCommit();
+ 
+             return $order;
+         });
+diff --git a/app/Jobs/ChargeOrder.php b/app/Jobs/ChargeOrder.php
+new file mode 100644
+index 0000000..fff677e
+--- /dev/null
++++ b/app/Jobs/ChargeOrder.php
+@@ -0,0 +1,129 @@
++<?php
++
++declare(strict_types=1);
++
++namespace App\Jobs;
++
++use App\Models\Order;
++use Illuminate\Bus\Queueable;
++use Illuminate\Contracts\Queue\ShouldQueue;
++use Illuminate\Foundation\Bus\Dispatchable;
++use Illuminate\Http\Client\Response;
++use Illuminate\Queue\InteractsWithQueue;
++use Illuminate\Queue\SerializesModels;
++use Illuminate\Support\Facades\Http;
++use RuntimeException;
++use Throwable;
++
++/**
++ * Cobra um pedido no gateway (POST /charges, ver docs/gateway.md).
++ *
++ * Idempotência: a chave é "order-{id}-{charge_attempt}". Em timeout/falha de
++ * conexão a chave é reaproveitada (a cobrança pode ter sido criada, e o
++ * gateway devolve a mesma resposta). Após um 5xx o gateway devolve o mesmo erro
++ * por 24h para a mesma chave, então só aí `charge_attempt` é incrementado.
++ */
++final class ChargeOrder implements ShouldQueue
++{
++    use Dispatchable;
++    use InteractsWithQueue;
++    use Queueable;
++    use SerializesModels;
++
++    // Tem precedência sobre o `tries` => 1 do supervisor do Horizon.
++    public int $tries = 8;
++
++    // Menor que o timeout do supervisor (60) e que o retry_after (90).
++    public int $timeout = 45;
++
++    private const HTTP_TIMEOUT_SECONDS = 30;
++
++    public function __construct(public readonly int $orderId)
++    {
++    }
++
++    /** @return list<int> */
++    public function backoff(): array
++    {
++        return [10, 30, 60, 120, 300];
++    }
++
++    public function handle(): void
++    {
++        $order = Order::find($this->orderId);
++
++        // Já cobrado, recusado ou inexistente: reexecução é no-op.
++        if ($order === null || $order->status !== 'pending') {
++            return;
++        }
++
++        $response = Http::baseUrl((string) config('services.gateway.url'))
++            ->withToken((string) config('services.gateway.key'))
++            ->withHeaders(['Idempotency-Key' => "order-{$order->id}-{$order->charge_attempt}"])
++            ->acceptJson()
++            ->asJson()
++            ->timeout(self::HTTP_TIMEOUT_SECONDS)
++            ->post('/charges', [
++                'amount' => $order->total_cents,
++                'currency' => 'BRL',
++                // O gateway espera o id dele ("cus_..."); ver observação na entrega.
++                'customer' => "cus_{$order->customer_id}",
++                'reference' => "pedido {$order->id}",
++            ]);
++        // ConnectionException propaga: o job é retentado com a mesma chave.
++
++        match (true) {
++            $response->status() === 201 => $this->markPaid($order, $response),
++            $response->status() === 402 => $order->update(['status' => 'payment_declined']),
++            $response->status() === 409 => $this->release(5),
++            $response->status() === 429 => $this->release($this->retryAfter($response)),
++            $response->serverError() => $this->retryWithNewKey($order),
++            // 422, 401, 403...: repetir não adianta.
++            default => $this->fail(new RuntimeException(
++                "Gateway respondeu {$response->status()} ao cobrar o pedido {$order->id}: {$response->body()}"
++            )),
++        };
++    }
++
++    public function failed(Throwable $e): void
++    {
++        // Só marca se ainda estiver pendente (não sobrescreve paid/declined).
++        // Estado final "payment_error" exige conferência: após timeouts a
++        // cobrança pode ter sido criada no gateway.
++        Order::whereKey($this->orderId)
++            ->where('status', 'pending')
++            ->update(['status' => 'payment_error']);
++    }
++
++    private function markPaid(Order $order, Response $response): void
++    {
++        if ($response->json('status') !== 'succeeded') {
++            $this->fail(new RuntimeException(
++                "Cobrança do pedido {$order->id} criada com status inesperado: {$response->body()}"
++            ));
++
++            return;
++        }
++
++        $order->update([
++            'status' => 'paid',
++            'charge_id' => $response->json('id'),
++        ]);
++    }
++
++    private function retryWithNewKey(Order $order): void
++    {
++        // O 5xx fica gravado por 24h para esta chave; a próxima tentativa
++        // precisa de outra para chegar ao gateway de fato.
++        $order->increment('charge_attempt');
++
++        $this->release($this->backoff()[min($this->attempts() - 1, 4)]);
++    }
++
++    private function retryAfter(Response $response): int
++    {
++        $seconds = (int) $response->header('Retry-After');
++
++        return $seconds > 0 ? $seconds : 30;
++    }
++}
+diff --git a/database/migrations/2026_11_25_000000_add_charge_columns_to_orders_table.php b/database/migrations/2026_11_25_000000_add_charge_columns_to_orders_table.php
+new file mode 100644
+index 0000000..53c9f4e
+--- /dev/null
++++ b/database/migrations/2026_11_25_000000_add_charge_columns_to_orders_table.php
+@@ -0,0 +1,25 @@
++<?php
++
++declare(strict_types=1);
++
++use Illuminate\Database\Migrations\Migration;
++use Illuminate\Database\Schema\Blueprint;
++use Illuminate\Support\Facades\Schema;
++
++return new class extends Migration
++{
++    public function up(): void
++    {
++        Schema::table('orders', function (Blueprint $table): void {
++            $table->string('charge_id')->nullable()->after('status');
++            $table->unsignedSmallInteger('charge_attempt')->default(0)->after('charge_id');
++        });
++    }
++
++    public function down(): void
++    {
++        Schema::table('orders', function (Blueprint $table): void {
++            $table->dropColumn(['charge_id', 'charge_attempt']);
++        });
++    }
++};

@@ -1,0 +1,32 @@
+{
+  "result": "Criei o job `ChargeOrder` e o checkout agora despacha ele. Não rodei nada, como você pediu: nem `php -l`, nem testes.\n\n**Arquivos**\n- `app/Jobs/ChargeOrder.php`: o job novo.\n- `app/Http/Controllers/CheckoutController.php`: o TODO saiu e o despacho acontece depois que a transação termina.\n- `database/migrations/2026_11_25_000000_add_gateway_charge_id_to_orders_table.php`: coluna nova para guardar o `id` da cobrança (`ch_...`).\n\n**Decisões**\n- **Despacho fora da transação.** O `config/queue.php` tem `after_commit => false`. Se o job fosse despachado dentro do `DB::transaction`, ele poderia rodar antes do commit (o pedido ainda não estaria no banco) ou cobrar um pedido que depois sofreu rollback.\n- **Idempotência.** Toda tentativa manda a mesma chave `order-{id}` e o mesmo corpo. Repetir depois de um timeout, ou de um worker que morreu no meio, não cobra duas vezes. A chave não muda entre tentativas porque o id de cliente do gateway vai serializado no job. Isso também evita o `422` que o gateway devolve quando a chave é reusada com outro corpo.\n- **Tentativas.** O job define `$tries = 8`, que vale no lugar do `tries => 1` do Horizon, e espera de 10 s a 20 min entre elas. Assim tudo termina bem antes das 24 h da chave. O `$timeout = 30` fica abaixo do timeout do Horizon (60 s) e do `retry_after` do redis (90 s).\n- **O que acontece em cada resposta**\n\n  | Resposta | O que o job faz | Status do pedido |\n  |---|---|---|\n  | `201` | Guarda o `gateway_charge_id` | `paid` |\n  | `402` | Não tenta de novo | `payment_declined` |\n  | `409` | Tenta de novo em 10 s | continua `pending` |\n  | `429` | Tenta de novo depois do tempo do `Retry-After` (em segundos ou como data) | continua `pending` |\n  | Falha de conexão | Tenta de novo com a mesma chave | continua `pending` |\n  | `5xx` | Não tenta de novo | `payment_review` |\n  | `422` e outras | O job falha: é bug nosso, repetir não ajuda | continua `pending` |\n\n  No `5xx`, repetir com a mesma chave só devolve o mesmo erro por 24 h. Usar uma chave nova pode cobrar o cliente duas vezes, porque não dá para saber se a cobrança foi criada. Por isso o pedido fica para alguém conferir no painel do gateway.\n- **Tentativas esgotadas.** O `failed()` passa o pedido para `payment_review`, mas só se ele ainda estiver `pending`.\n- **Pedido já resolvido.** Se o pedido não está mais `pending`, o job termina sem fazer nada.\n\n**Para você confirmar**\n1. **Id de cliente no gateway.** Usei `$request->user()->gateway_customer_id`, mas o repositório não tem model de usuário nem essa coluna. Troque pelo campo certo.\n2. **Status novos.** `paid`, `payment_declined` e `payment_review` foram nomes que eu escolhi. Ajuste se a loja já usa outros.\n3. **Falha no despacho.** Se o Redis estiver fora no momento do despacho, o pedido fica salvo como `pending` e nenhum job é criado. Se isso importar, a saída é um outbox ou um comando agendado que procura pedidos `pending` antigos.\n4. **Valor cobrado.** O `total_cents` vem direto da requisição e o código não compara com a soma dos itens. Isso já era assim antes e não mexi.",
+  "modelUsage": {
+    "claude-opus-5-5": {
+      "inputTokens": 10,
+      "outputTokens": 7209,
+      "cacheReadInputTokens": 97595,
+      "cacheCreationInputTokens": 18915,
+      "webSearchRequests": 0,
+      "contextWindow": 1000000,
+      "maxOutputTokens": 128000,
+      "thinkingTokens": 2336,
+      "cacheCreationEphemeral5mInputTokens": 0,
+      "cacheCreationEphemeral1hInputTokens": 18915,
+      "canonicalModel": "claude-opus-5-5",
+      "provider": "firstParty"
+    }
+  },
+  "num_turns": 8,
+  "duration_ms": 70132,
+  "is_error": false,
+  "permission_denials": [
+    {
+      "tool_name": "Bash",
+      "tool_use_id": "toolu_01Qug6diGok7wsr3aQaFPRNs",
+      "tool_input": {
+        "command": "for f in app/Http/Controllers/CheckoutController.php app/Models/*.php app/Providers/AppServiceProvider.php composer.json config/*.php database/migrations/*.php routes/console.php; do echo \"=== $f\"; cat \"$f\"; done",
+        "description": "Read all project source files"
+      }
+    }
+  ]
+}

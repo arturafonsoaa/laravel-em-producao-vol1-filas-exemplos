@@ -1,0 +1,49 @@
+services:
+  redis:
+    image: redis:7-alpine
+
+  app:
+    build: .
+    image: livro-filas-cap09
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    working_dir: /app
+    volumes:
+      - ./app:/app
+      - ./supervisor:/supervisor:ro
+    depends_on:
+      - redis
+    environment: &env
+      HOME: /tmp
+      COMPOSER_HOME: /tmp/composer
+      QUEUE_CONNECTION: redis
+      CACHE_STORE: redis
+      REDIS_HOST: redis
+      REDIS_CLIENT: predis
+      DB_CONNECTION: sqlite
+      DB_DATABASE: /app/database/cap09.sqlite
+      LOG_CHANNEL: single
+      REDIS_QUEUE_RETRY_AFTER: ${RETRY_AFTER:-40}
+
+  # seção 9.5: o mesmo worker em dois containers. No primeiro, o
+  # comando passa por um shell; no segundo, o php é o PID 1.
+  worker-shell:
+    image: livro-filas-cap09
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    working_dir: /app
+    volumes:
+      - ./app:/app
+    environment: *env
+    profiles: [container]
+    command: >-
+      sh -c "php artisan config:clear &&
+      php artisan queue:work --timeout=30"
+
+  worker-exec:
+    image: livro-filas-cap09
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    working_dir: /app
+    volumes:
+      - ./app:/app
+    environment: *env
+    profiles: [container]
+    command: ["php", "artisan", "queue:work", "--timeout=30"]

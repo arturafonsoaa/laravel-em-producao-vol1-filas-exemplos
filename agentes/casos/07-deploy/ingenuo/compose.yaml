@@ -1,0 +1,16 @@
+# produção em container (servidor novo)
+services:
+  app:
+    image: registry.example.com/loja:${TAG}
+    env_file: .env
+    ports:
+      - "8080:8080"
+
+  worker:
+    image: registry.example.com/loja:${TAG}
+    env_file: .env
+    command: sh -c "php artisan config:cache && php artisan queue:work redis --timeout=60 --max-time=3600"
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine

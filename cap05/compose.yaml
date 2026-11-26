@@ -1,0 +1,45 @@
+services:
+  redis:
+    image: redis:7-alpine
+
+  # só para o teste da consulta em failed_jobs (testar.sh as sobe)
+  mysql:
+    image: mysql:8.4
+    profiles: [sql]
+    environment:
+      MYSQL_ROOT_PASSWORD: secret
+      MYSQL_DATABASE: laravel
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-psecret"]
+      interval: 2s
+      retries: 30
+
+  postgres:
+    image: postgres:17-alpine
+    profiles: [sql]
+    environment:
+      POSTGRES_PASSWORD: secret
+      POSTGRES_DB: laravel
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      retries: 30
+
+  app:
+    build: .
+    image: livro-filas-cap05
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    working_dir: /app
+    volumes:
+      - ./app:/app
+    depends_on:
+      - redis
+    environment:
+      HOME: /tmp
+      COMPOSER_HOME: /tmp/composer
+      QUEUE_CONNECTION: redis
+      CACHE_STORE: redis
+      REDIS_HOST: redis
+      REDIS_CLIENT: predis
+      LOG_CHANNEL: single
+      REDIS_QUEUE_RETRY_AFTER: ${RETRY_AFTER:-90}

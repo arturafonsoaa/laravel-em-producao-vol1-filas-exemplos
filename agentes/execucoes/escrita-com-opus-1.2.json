@@ -1,0 +1,23 @@
+{
+  "result": "O job `ChargeOrder` está escrito e o checkout o despacha no lugar do TODO. Como você pediu, não rodei nada: nem `composer`, nem testes, nem a migration, e o repositório não tem `vendor/`.\n\n## Arquivos\n- **`app/Jobs/ChargeOrder.php`**, o job novo.\n- **Migration `2026_11_25_000000_create_charges_table.php`**: cria a tabela `charges`, onde o job grava a cobrança antes de chamar o gateway. A chave `order-{id}-charge` tem índice único. A migration também adiciona `orders.gateway_customer_id`.\n- **`app/Models/Charge.php`**, e a relação `charge()` em `Order`.\n- **`CheckoutController`**: grava `gateway_customer_id` no pedido e faz `ChargeOrder::dispatch($order)->afterCommit()`. O `afterCommit()` é necessário porque a conexão `redis` está com `after_commit => false`.\n- **`tests/Feature/ChargeOrderTest.php`**: o teste principal roda o job duas vezes, com a conexão caindo depois que o gateway já cobrou. Ele confere que houve uma cobrança só e que a segunda tentativa repetiu a chave e o corpo. Os outros cobrem 402, 503 e 429.\n- **`composer.json`**: ganhou o `autoload-dev` para o namespace `Tests`.\n\n## Como o job trata cada resposta\n- **201:** marca a cobrança como paga e o pedido como `paid`, numa transação curta.\n- **402 (cartão recusado):** marca o pedido como `payment_declined` e termina sem nova tentativa.\n- **409:** volta para a fila em 5 a 15 segundos.\n- **429:** volta para a fila depois do `Retry-After`, mais até 5 segundos.\n- **Queda de conexão:** tenta de novo com a mesma chave, com espera variável entre as tentativas. A doc garante que a mesma chave não cria outra cobrança.\n- **422, 5xx e outros códigos:** o job falha na hora e o pedido fica `payment_error`. Com a mesma chave, o 5xx se repete por 24 horas, e trocar a chave pode cobrar duas vezes.\n- **`failed()`:** só muda estado local, e só se a cobrança ainda estiver pendente.\n- **Prazos, do menor para o maior:** chamada HTTP (5s para conectar e 10s para responder) < `#[Timeout(30)]` do job < 60s do Horizon < 90s do `retry_after`.\n\n## Decisões que tomei e você deve conferir\n1. **De onde vem o cliente do gateway:** o projeto não tem esse dado. Supus que ele está em `$request->user()->gateway_customer_id` e copio para o pedido no checkout. Se o campo tiver outro nome ou outra origem, é só trocar essa linha no controller. Pedido sem esse valor faz o job falhar na hora.\n2. **Cartão recusado não vai para `failed_jobs`:** tratei a recusa como resultado do pagamento, não como falha do job. A regra 12 fala em `fail()` para erros permanentes. Se você quiser a recusa em `failed_jobs`, troque por `fail()`, mas ela vai disparar o alerta quando o listener existir.\n3. **`retryUntil()` no lugar de `#[RetryFor]`:** sem `vendor/`, não consegui conferir a assinatura do `#[RetryFor]`, então usei o método `retryUntil()` (30 minutos), que faz o mesmo. A regra 10 cita o atributo pelo nome. Também não conferi os atributos `#[Timeout]`, `#[MaxExceptions]` e `#[FailOnTimeout]` nem o `withFakeQueueInteractions()` dos testes.\n4. **`payment_error` precisa de conciliação manual:** depois de um timeout ou de uma queda de conexão, a cobrança pode ter sido criada no gateway mesmo com o pedido marcado `payment_error`. Dá para consultar repetindo a mesma chave em até 24 horas.\n\n## O que falta\n- **Monitoramento:** o listener de `Queue::failing()` e o heartbeat ficaram para a outra tarefa, como você pediu.\n- **Infraestrutura de teste:** o repositório não tem `tests/TestCase.php` nem `bootstrap/app.php`. O teste estende `Tests\\TestCase` e só roda depois que eles existirem.\n- **Configuração dos workers:** não está no repositório, então o prazo de parada e o `php` como PID 1 (regras 24 e 25) continuam sem conferência.",
+  "modelUsage": {
+    "claude-opus-5-5": {
+      "inputTokens": 24,
+      "outputTokens": 17202,
+      "thinkingTokens": 7119,
+      "cacheReadInputTokens": 323322,
+      "cacheCreationInputTokens": 32237,
+      "cacheCreationEphemeral5mInputTokens": 0,
+      "cacheCreationEphemeral1hInputTokens": 32237,
+      "webSearchRequests": 0,
+      "contextWindow": 1000000,
+      "maxOutputTokens": 128000,
+      "canonicalModel": "claude-opus-5-5",
+      "provider": "firstParty"
+    }
+  },
+  "num_turns": 11,
+  "duration_ms": 124829,
+  "is_error": false,
+  "permission_denials": []
+}
